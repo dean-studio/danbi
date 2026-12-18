@@ -79,6 +79,38 @@ fn is_tree_relevant(vault: &Path, path: &Path) -> bool {
     is_md || path.extension().is_none()
 }
 
+/// Should this change push the backup deadline forward?
+///
+/// 백업 워커는 한 바퀴 돌 때마다 결과(`last_run_at`)를 루트 `config.json`
+/// 에 저장한다. 그 저장이 다시 백업을 예약하면 5초마다 vault 전체 + 백업
+/// 폴더(Dropbox 등)를 끝없이 훑는 루프가 된다. 그래서 루트 `config.json`
+/// (과 `write_atomic` 의 임시 파일), 백업이 어차피 건너뛰는 폴더(`exclude`
+/// — `.git`, `.danbi` 등), 백업 자신의 `.danbi-tmp` 는 예약하지 않는다.
+/// `config.json` 은 다른 파일이 바뀔 때 함께 복사된다.
+fn is_backup_relevant(vault: &Path, path: &Path, exclude: &[String]) -> bool {
+    let Ok(rel) = path.strip_prefix(vault) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let segs: Vec<&str> = match rel.iter().map(|s| s.to_str()).collect() {
+        Some(v) => v,
+        None => return false,
+    };
+    if segs.iter().any(|s| exclude.iter().any(|e| e == s)) {
+        return false;
+    }
+    let name = segs.last().copied().unwrap_or("");
+    if name.ends_with(".danbi-tmp") {
+        return false;
+    }
+    if segs.len() == 1 && (name == "config.json" || name.starts_with(".config.json.tmp-")) {
+        return false;
+    }
+    true
+}
+
 /// Upper bound on the paths carried in one `vault:changed` payload. A
 /// bulk operation (git checkout, template apply) can touch thousands of
 /// files; past this the frontend should just refresh everything, so we
@@ -265,7 +297,12 @@ fn build_debouncer(
                     // stays eventually consistent with the vault. The
                     // worker thread (spawned in `start`) reads this.
                     if let Ok(Some(cfg)) = config::load_config(&watch_path) {
-                        if cfg.backup.enabled && cfg.backup.path.is_some() {
+                        let backup_relevant = events.iter().any(|ev| {
+                            ev.event.paths.iter().any(|p| {
+                                is_backup_relevant(&watch_path, p, &cfg.backup.exclude)
+                            })
+                        });
+                        if cfg.backup.enabled && cfg.backup.path.is_some() && backup_relevant {
                             sched_for_events
                                 .schedule(Duration::from_millis(cfg.backup.debounce_ms));
                         }
@@ -482,6 +519,36 @@ mod payload_tests {
         assert_eq!(strs(&p, "paths").len(), MAX_CHANGED_PATHS);
         assert_eq!(strs(&p, "projects"), vec!["A"]);
         assert_eq!(p["truncated"], true);
+    }
+
+    /// 백업이 끝나며 config.json 에 결과를 저장하는 것이 다시 백업을
+    /// 예약하면 무한 루프 — 그 경로들은 백업을 예약하지 않아야 한다.
+    #[test]
+    fn backup_ignores_its_own_config_save_and_excluded_dirs() {
+        use super::is_backup_relevant;
+        let v = vault();
+        let ex: Vec<String> = [".git", ".danbi", ".DS_Store"].iter().map(|s| s.to_string()).collect();
+        for noise in [
+            v.join("config.json"),
+            v.join(".config.json.tmp-123-4"),
+            v.join(".git/index"),
+            v.join(".git/objects/ab/cdef"),
+            v.join(".danbi/reviews.json"),
+            v.join("Projects/A/.DS_Store"),
+            v.join("Projects/A/x.md.danbi-tmp"),
+            PathBuf::from("/tmp/elsewhere/x.md"),
+        ] {
+            assert!(!is_backup_relevant(&v, &noise, &ex), "{}", noise.display());
+        }
+        for real in [
+            v.join("Projects/A/x.md"),
+            v.join("Projects/A/config.json"),
+            v.join("Projects/A/_assets/a.png"),
+            v.join("history.jsonl"),
+            v.join("log.md"),
+        ] {
+            assert!(is_backup_relevant(&v, &real, &ex), "{}", real.display());
+        }
     }
 
     #[test]

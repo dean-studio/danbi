@@ -352,7 +352,10 @@ fn parse_from(
         if buf[i] == b'\n' {
             if let Ok(s) = std::str::from_utf8(&buf[line_start..i]) {
                 let t = s.trim();
-                if !t.is_empty() {
+                // transcript 바이트 대부분은 도구 결과·사용자 메시지 줄이다.
+                // 사용량은 `"usage"` 키가 있는 assistant 줄에만 있으므로
+                // 그 키가 없는 줄은 JSON 파싱 없이 건너뛴다 (결과 동일).
+                if !t.is_empty() && t.contains("\"usage\"") {
                     if let Some(ev) = parse_line(t, account) {
                         push_merged(&mut events, ev);
                     }
@@ -415,6 +418,16 @@ enum CacheUpdate {
 /// 뒤 새로 생기면 전체 재파싱으로 안전하게 폴백.
 fn refresh_cache() {
     use crate::warmup::{self, TASK_USAGE};
+
+    // 한 번에 하나만. 앱 시작 직후 사이드바(pulse)·홈 카드·팝오버가 동시에
+    // 부르면 각자 같은 파일을 처음부터 파싱해 CPU 를 몇 배로 썼다. 뒤에 온
+    // 호출은 앞 호출이 끝나길 기다렸다가, 바뀐 게 없으면 stat 만 하고 끝난다.
+    static REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 프로세스가 새로 떴으면 지난번 저장해 둔 캐시부터 채운다 — 재부팅
+    // 뒤에도 그 이후 늘어난 tail 만 파싱하면 된다.
+    load_snapshot_once();
 
     // 첫 로딩 진행률 — 프런트 "준비 중" 카드가 300ms 마다 읽는다.
     warmup::phase(TASK_USAGE, "listing", 0);
@@ -501,6 +514,8 @@ fn refresh_cache() {
         a.oldest_mtime_ms = oldest.get(a.account).copied();
     }
 
+    let mut changed = !work.is_empty();
+
     // 3) 짧게 write-lock 을 잡고 반영 + 죽은 파일 정리.
     if let Ok(mut cache) = cache().write() {
         for (path, update) in work {
@@ -547,10 +562,265 @@ fn refresh_cache() {
         // 사라진 파일은 캐시에서 제거.
         let alive: std::collections::HashSet<&Path> =
             files.iter().map(|(p, _)| p.as_path()).collect();
+        let before = cache.files.len();
         cache.files.retain(|p, _| alive.contains(p.as_path()));
+        changed |= cache.files.len() != before;
         cache.accounts = accounts;
     }
+    if changed {
+        save_snapshot_throttled();
+    }
     warmup::finish(TASK_USAGE);
+}
+
+// ---------- 디스크 스냅샷 ----------
+//
+// 캐시는 메모리에만 있어서, 앱을 다시 켤 때마다(특히 재부팅 직후) 모든
+// 계정의 transcript 를 처음부터 다시 읽었다 — 2026-12 기준 7개 계정
+// 17.8GB, release 빌드에서도 20초+. 파싱 결과(파일별 mtime·size·오프셋·
+// 이벤트)를 `~/Library/Application Support/danbi/cc_usage_cache.bin` 에
+// 저장해 두고 시작 때 읽는다. 내용이 안 맞으면(버전·손상) 버리고 전체 파싱.
+// vault 밖이라 watcher·백업·git 과 무관하다.
+
+/// 형식이나 `parse_line` 의 규칙(무엇을 이벤트로 세는지)이 바뀌면 숫자를
+/// 올린다 — 옛 파일은 버리고 전체 파싱.
+const SNAPSHOT_MAGIC: &[u8; 8] = b"DNBCCU01";
+/// 활성 세션이 계속 append 하므로 팝오버를 열 때마다 저장하면 낭비다.
+/// 저장 사이 간격 — 그 사이에 꺼져도 다음 시작 때 tail 몇 분치만 더 읽는다.
+const SNAPSHOT_SAVE_EVERY_MS: i64 = 5 * 60_000;
+
+fn snapshot_path() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("danbi").join("cc_usage_cache.bin"))
+}
+
+fn load_snapshot_once() {
+    static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOADED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Some(path) = snapshot_path() else { return };
+    let Ok(bytes) = fs::read(&path) else { return };
+    let Some(files) = decode_snapshot(&bytes) else {
+        let _ = fs::remove_file(&path);
+        return;
+    };
+    if let Ok(mut c) = cache().write() {
+        if c.files.is_empty() {
+            c.files = files;
+        }
+    }
+}
+
+/// 마지막 저장 뒤 [`SNAPSHOT_SAVE_EVERY_MS`] 가 지났으면(또는 이 프로세스에서
+/// 아직 저장한 적이 없으면) 인코딩해서 별도 스레드로 쓴다.
+fn save_snapshot_throttled() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_SAVE_MS: AtomicI64 = AtomicI64::new(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let last = LAST_SAVE_MS.load(Ordering::Relaxed);
+    if last != 0 && now - last < SNAPSHOT_SAVE_EVERY_MS {
+        return;
+    }
+    LAST_SAVE_MS.store(now, Ordering::Relaxed);
+    let Some(path) = snapshot_path() else { return };
+    let Some(bytes) = cache().read().ok().map(|c| encode_snapshot(&c.files)) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = write_snapshot(&path, &bytes) {
+            eprintln!("[cc_usage] 캐시 저장 실패: {e}");
+        }
+    });
+}
+
+fn write_snapshot(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("bin.tmp-{}", std::process::id()));
+    let res = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn remove_snapshot() {
+    if let Some(p) = snapshot_path() {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn put_zigzag(out: &mut Vec<u8>, v: i64) {
+    put_varint(out, ((v << 1) ^ (v >> 63)) as u64);
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    put_varint(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+struct SnapReader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> SnapReader<'a> {
+    fn varint(&mut self) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.b.get(self.i)?;
+            self.i += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    fn zigzag(&mut self) -> Option<i64> {
+        let v = self.varint()?;
+        Some(((v >> 1) as i64) ^ -((v & 1) as i64))
+    }
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = usize::try_from(self.varint()?).ok()?;
+        let end = self.i.checked_add(n)?;
+        let s = self.b.get(self.i..end)?;
+        self.i = end;
+        Some(s)
+    }
+    fn u64_le(&mut self) -> Option<u64> {
+        let s = self.b.get(self.i..self.i + 8)?;
+        self.i += 8;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    }
+}
+
+/// 문자열 표 + 파일별 이벤트. 숫자는 varint, 시각은 직전 이벤트와의 차이,
+/// dedup 해시는 고정 8바이트.
+fn encode_snapshot(files: &HashMap<PathBuf, FileEntry>) -> Vec<u8> {
+    let mut table: Vec<&'static str> = Vec::new();
+    let mut idx: HashMap<&'static str, u64> = HashMap::new();
+    let mut id = |s: &'static str| -> u64 {
+        *idx.entry(s).or_insert_with(|| {
+            table.push(s);
+            (table.len() - 1) as u64
+        })
+    };
+    let mut body = Vec::new();
+    let entries: Vec<(&str, &FileEntry)> = files
+        .iter()
+        .filter_map(|(p, e)| Some((p.to_str()?, e)))
+        .collect();
+    put_varint(&mut body, entries.len() as u64);
+    for (path, e) in entries {
+        put_bytes(&mut body, path.as_bytes());
+        put_zigzag(&mut body, e.mtime_ms);
+        put_varint(&mut body, e.size);
+        put_varint(&mut body, e.parsed_bytes);
+        put_varint(&mut body, e.events.len() as u64);
+        let mut prev_ts = 0i64;
+        for ev in &e.events {
+            put_zigzag(&mut body, ev.ts_ms.wrapping_sub(prev_ts));
+            prev_ts = ev.ts_ms;
+            for s in [ev.account, ev.session_id, ev.cwd, ev.model, ev.backend] {
+                put_varint(&mut body, id(s));
+            }
+            for n in [
+                ev.input_tokens,
+                ev.output_tokens,
+                ev.cache_creation_tokens,
+                ev.cache_5m_tokens,
+                ev.cache_1h_tokens,
+                ev.cache_read_tokens,
+            ] {
+                put_varint(&mut body, n);
+            }
+            body.extend_from_slice(&ev.dedup_key.to_le_bytes());
+        }
+    }
+    let mut out = Vec::with_capacity(body.len() + 64 * 1024);
+    out.extend_from_slice(SNAPSHOT_MAGIC);
+    put_varint(&mut out, table.len() as u64);
+    for s in &table {
+        put_bytes(&mut out, s.as_bytes());
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+fn decode_snapshot(b: &[u8]) -> Option<HashMap<PathBuf, FileEntry>> {
+    let rest = b.strip_prefix(SNAPSHOT_MAGIC.as_slice())?;
+    let mut r = SnapReader { b: rest, i: 0 };
+    let n_str = r.varint()? as usize;
+    let mut table: Vec<&'static str> = Vec::with_capacity(n_str.min(1 << 20));
+    for _ in 0..n_str {
+        table.push(intern(std::str::from_utf8(r.bytes()?).ok()?));
+    }
+    let s = |r: &mut SnapReader| -> Option<&'static str> {
+        table.get(usize::try_from(r.varint()?).ok()?).copied()
+    };
+    let n_files = r.varint()? as usize;
+    let mut files = HashMap::with_capacity(n_files.min(1 << 20));
+    for _ in 0..n_files {
+        let path = PathBuf::from(std::str::from_utf8(r.bytes()?).ok()?);
+        let mtime_ms = r.zigzag()?;
+        let size = r.varint()?;
+        let parsed_bytes = r.varint()?;
+        let n_ev = r.varint()? as usize;
+        let mut events = Vec::with_capacity(n_ev.min(1 << 20));
+        let mut ts = 0i64;
+        for _ in 0..n_ev {
+            ts = ts.wrapping_add(r.zigzag()?);
+            events.push(CcEvent {
+                ts_ms: ts,
+                account: s(&mut r)?,
+                session_id: s(&mut r)?,
+                cwd: s(&mut r)?,
+                model: s(&mut r)?,
+                backend: s(&mut r)?,
+                input_tokens: r.varint()?,
+                output_tokens: r.varint()?,
+                cache_creation_tokens: r.varint()?,
+                cache_5m_tokens: r.varint()?,
+                cache_1h_tokens: r.varint()?,
+                cache_read_tokens: r.varint()?,
+                dedup_key: r.u64_le()?,
+            });
+        }
+        files.insert(
+            path,
+            FileEntry {
+                mtime_ms,
+                size,
+                parsed_bytes,
+                events,
+            },
+        );
+    }
+    if r.i != rest.len() {
+        return None;
+    }
+    Some(files)
 }
 
 /// 캐시를 최신화한 뒤 read-lock 을 잡은 채, 시간순 정렬된 **참조** 슬라이스로
@@ -617,6 +887,8 @@ pub fn invalidate_cache() {
     if let Ok(mut c) = cache().write() {
         c.files.clear();
     }
+    // 저장본도 지워야 다음 시작 때 옛 집계가 되살아나지 않는다.
+    remove_snapshot();
 }
 
 // ---------- 집계 출력 ----------
@@ -1499,6 +1771,76 @@ mod tests {
                 ("2026-10-03", 30),
             ]
         );
+    }
+
+    /// 저장본을 읽으면 원래 캐시와 같아야 하고, 망가진 파일은 통째로 버린다.
+    #[test]
+    fn snapshot_round_trips_and_rejects_corruption() {
+        let mut files = HashMap::new();
+        files.insert(
+            PathBuf::from("/x/.claude-a/projects/p/s1.jsonl"),
+            FileEntry {
+                mtime_ms: 1_797_000_000_123,
+                size: 12_345,
+                parsed_bytes: 12_000,
+                events: vec![
+                    CcEvent {
+                        account: intern("a"),
+                        dedup_key: u64::MAX - 3,
+                        cache_1h_tokens: 9,
+                        ..ev(1_797_000_000_000, "claude-opus-4-7", "bedrock", 10, 20, 7, 300_000)
+                    },
+                    ev(1_796_999_000_000, "claude-haiku-4-5", "anthropic_api", 0, u64::MAX, 0, 1),
+                ],
+            },
+        );
+        files.insert(
+            PathBuf::from("/x/.claude/projects/q/s2.jsonl"),
+            FileEntry { mtime_ms: -5, size: 0, parsed_bytes: 0, events: vec![] },
+        );
+        let bytes = encode_snapshot(&files);
+        let back = decode_snapshot(&bytes).expect("decode");
+        assert_eq!(back.len(), 2);
+        for (p, e) in &files {
+            let b = &back[p];
+            assert_eq!((b.mtime_ms, b.size, b.parsed_bytes), (e.mtime_ms, e.size, e.parsed_bytes));
+            assert_eq!(format!("{:?}", b.events), format!("{:?}", e.events));
+        }
+        assert!(decode_snapshot(&bytes[..bytes.len() - 1]).is_none());
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(decode_snapshot(&extra).is_none());
+        assert!(decode_snapshot(b"DNBCCU00").is_none());
+    }
+
+    /// 실제 ~/.claude* 로 확인: 저장본 + tail 로 채운 캐시가 파일마다 처음부터
+    /// 다시 파싱한 결과와 같은지. 읽기만 한다 (저장본은 앱과 같은 위치에 씀).
+    /// `cargo test --release --lib snapshot_matches_full_parse -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn snapshot_matches_full_parse() {
+        refresh_cache();
+        let c = cache().read().unwrap();
+        let accounts = account_dirs();
+        let (mut same, mut skipped) = (0usize, 0usize);
+        for (path, entry) in &c.files {
+            let Ok(meta) = fs::metadata(path) else { skipped += 1; continue };
+            if mtime_ms(&meta) != entry.mtime_ms || meta.len() != entry.size {
+                skipped += 1; // 그 사이 바뀐 활성 파일
+                continue;
+            }
+            let account = accounts
+                .iter()
+                .find(|a| path.starts_with(&a.projects))
+                .map(|a| a.account)
+                .unwrap_or(DEFAULT_ACCOUNT);
+            let (fresh, parsed) = parse_from(path, 0, account).unwrap();
+            assert_eq!(parsed, entry.parsed_bytes, "{}", path.display());
+            assert_eq!(format!("{:?}", fresh), format!("{:?}", entry.events), "{}", path.display());
+            same += 1;
+        }
+        eprintln!("[snapshot] 일치 {same}개 · 건너뜀 {skipped}개");
+        assert!(same > 0);
     }
 
     #[test]

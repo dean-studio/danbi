@@ -514,7 +514,12 @@ pub fn save_config(vault: &std::path::Path, cfg: &DanbiConfig) -> DanbiResult<()
         cfg.version = CURRENT_SCHEMA_VERSION;
     }
     let s = serde_json::to_string_pretty(&cfg)?;
-    std::fs::write(&p, &s)?;
+    // 여러 스레드(명령·watcher 등)가 동시에 저장하면 `std::fs::write` 의
+    // truncate→write 가 엇갈려 "짧은 내용 + 긴 내용의 꼬리" 가 남는다
+    // (json: trailing characters). 잠금으로 저장을 한 줄로 세우고,
+    // 임시 파일 → rename 으로 읽는 쪽이 늘 온전한 파일만 보게 한다.
+    let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_atomic(&p, s.as_bytes())?;
 
     // Keep the fixed pointer in sync. The read side (`load_config()` with no
     // arg, `current_vault_path()`, and the MCP server) always resolves the
@@ -528,10 +533,45 @@ pub fn save_config(vault: &std::path::Path, cfg: &DanbiConfig) -> DanbiResult<()
         let pointer = config_path(&default_dir);
         if pointer != p {
             let _ = std::fs::create_dir_all(&default_dir);
-            let _ = std::fs::write(&pointer, &s);
+            let _ = write_atomic(&pointer, s.as_bytes());
         }
     }
     Ok(())
+}
+
+static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 같은 폴더의 임시 dotfile 에 다 쓰고 fsync 한 뒤 rename 으로 바꿔 넣는다.
+/// rename 은 같은 파일시스템 안에서 원자적이라 다른 스레드·프로세스가
+/// 반쯤 쓴 파일을 읽는 일이 없다. dotfile 이라 vault watcher 도 무시한다.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> DanbiResult<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| DanbiError::Other(format!("no parent dir: {}", path.display())))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.json".into());
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.map_err(Into::into)
 }
 
 /// Applies in-place migrations for older schema versions. The v1 layout used a
@@ -542,6 +582,41 @@ pub fn save_config(vault: &std::path::Path, cfg: &DanbiConfig) -> DanbiResult<()
 fn migrate(cfg: DanbiConfig) -> DanbiConfig {
     // Place for future migrations. For now, v1 → v2 is purely a stamp bump.
     cfg
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::write_atomic;
+
+    /// 동시에 길이가 다른 내용을 여러 번 써도 결과는 늘 둘 중 하나와
+    /// 정확히 같다 (꼬리가 남지 않는다).
+    #[test]
+    fn concurrent_writes_never_leave_trailing_bytes() {
+        let dir = std::env::temp_dir().join(format!("danbi-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        let long = format!("{{\"a\":\"{}\"}}", "x".repeat(50_000));
+        let short = "{\"a\":1}".to_string();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                let body = if i % 2 == 0 { long.clone() } else { short.clone() };
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        write_atomic(&p, body.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let got = std::fs::read_to_string(&p).unwrap();
+        assert!(got == long || got == short);
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "임시 파일이 남으면 안 됨");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
